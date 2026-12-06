@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import aiohttp
 import fluxer
 from fluxer import Cog
+from fluxer.errors import NotFound
 from sqlalchemy import text
 from config import (
     logger,
@@ -31,8 +32,11 @@ from config import (
     QUESTLOG_LFG_API_TOKEN,
 )
 
+from utils.lodestone_maintenance import iter_maintenance_embeds
+
 POLL_INTERVAL = 5      # seconds between broadcast polls
 STAFF_BOARD_REFRESH_INTERVAL = 60
+MAINTENANCE_POLL_INTERVAL = 900
 STAFF_BOARD_CONFIG_KEY = "community_staff_board_v1"
 STAFF_BOARD_MESSAGE_KEY = "community_staff_board"
 # Fluxer's current public message request schema does not accept components.
@@ -335,6 +339,7 @@ class LfgCog(Cog):
         super().__init__(bot)
         self._broadcast_task: asyncio.Task | None = None
         self._last_staff_board_refresh = 0.0
+        self._maintenance_task = None
 
     # -----------------------------------------------------------------------
     # Background: poll fluxer_pending_broadcasts
@@ -345,6 +350,8 @@ class LfgCog(Cog):
         if self._broadcast_task is None or self._broadcast_task.done():
             self._broadcast_task = asyncio.ensure_future(self._broadcast_poll_loop())
             logger.info("LFG broadcast poll loop started")
+        if self._maintenance_task is None or self._maintenance_task.done():
+            self._maintenance_task = asyncio.create_task(self._poll_ffxiv_maintenance())
         # Delay so GUILD_CREATE events have time to arrive before we read bot.guilds
         await asyncio.sleep(2)
         await self._sync_guild_names()
@@ -437,9 +444,13 @@ class LfgCog(Cog):
         for field in embed_data.get("fields", []):
             if LINK_FIELD_KINDS.get(field.get("name")) in button_kinds:
                 continue
+            value = field["value"]
+            scheduled_time = embed_data.get("lfg_scheduled_time")
+            if field["name"] == "📅 When" and type(scheduled_time) is int:
+                value = f"<t:{scheduled_time}:F>"
             embed.add_field(
                 name=field["name"],
-                value=field["value"],
+                value=value,
                 inline=field.get("inline", True),
             )
         if embed_data.get("thumbnail"):
@@ -543,7 +554,7 @@ class LfgCog(Cog):
                 },
             )
 
-    async def _upsert_staff_board(self, guild_id, channel_id, embed_data):
+    async def _upsert_staff_board(self, guild_id, channel_id, embed_data, *, replace_missing_only=False):
         """Create one keyed Fluxer embed, then edit it when content changes."""
         message_key = self._tracked_message_key(embed_data)
         signature = self._embed_signature(embed_data)
@@ -552,6 +563,10 @@ class LfgCog(Cog):
         if str(state.get("channel_id")) == str(channel_id):
             message_id = state.get("message_id")
 
+        if embed_data.get("maintenance_ended") and not message_id:
+            return
+        if message_id and state.get("signature") == signature and replace_missing_only:
+            return
         embed = self._build_embed(embed_data)
         if message_id and state.get("signature") != signature:
             try:
@@ -562,6 +577,10 @@ class LfgCog(Cog):
                     f"Updated Fluxer tracked message {message_key} in channel {channel_id}"
                 )
             except Exception as error:
+                if replace_missing_only and not isinstance(error, NotFound):
+                    raise
+                if embed_data.get("maintenance_ended"):
+                    return
                 logger.warning(
                     f"Could not edit Fluxer tracked message {message_id}: {error}. "
                     f"A replacement will be posted."
@@ -584,6 +603,35 @@ class LfgCog(Cog):
             self._save_tracked_message_state(
                 guild_id, channel_id, message_id, signature, message_key
             )
+
+    @staticmethod
+    def _maintenance_destination():
+        with db_session_scope() as db:
+            row = db.execute(text(
+                "SELECT guild_id, channel_id FROM web_fluxer_webhook_configs "
+                "WHERE event_type='ffxiv_maintenance' AND is_enabled=1"
+            )).fetchone()
+            if row and _broadcast_destination_belongs_to_guild(db, row[0], row[1]):
+                return str(row[0]), str(row[1])
+        return None
+
+    async def _poll_ffxiv_maintenance(self):
+        await asyncio.sleep(5)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+            while True:
+                try:
+                    destination = self._maintenance_destination()
+                    if destination:
+                        async for embed in iter_maintenance_embeds(session):
+                            if self._maintenance_destination() != destination:
+                                break
+                            try:
+                                await self._upsert_staff_board(*destination, embed, replace_missing_only=True)
+                            except Exception as error:
+                                logger.warning("Could not deliver FFXIV maintenance notice (%s)", type(error).__name__)
+                except Exception as error:
+                    logger.warning("Could not check Lodestone maintenance (%s)", type(error).__name__)
+                await asyncio.sleep(MAINTENANCE_POLL_INTERVAL)
 
     async def _refresh_staff_board(self):
         """Resolve selected Fluxer roles and refresh the board when changed."""
