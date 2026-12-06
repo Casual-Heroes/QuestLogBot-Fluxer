@@ -16,6 +16,7 @@ from sqlalchemy.pool import QueuePool
 # warden.env is shared with Discord and is loaded below for the remaining
 # settings, but it must not replace Fluxer's dedicated credential.
 _quest_control_bot_secret_override = os.getenv("QUEST_CONTROL_BOT_SECRET")
+_ffxiv_timer_relay_secret_override = os.getenv("FFXIV_TIMER_RELAY_SECRET")
 
 # Load secrets - same secrets file as wardenbot (shared DB)
 _secrets_path = Path("/etc/casual-heroes/warden.env")
@@ -70,6 +71,10 @@ QUESTLOG_PUBLIC_URL = os.getenv(
 ).rstrip("/")
 QUESTLOG_BOT_SECRET = os.getenv("QUESTLOG_BOT_SECRET", "")
 QUEST_CONTROL_BOT_SECRET = os.getenv("QUEST_CONTROL_BOT_SECRET", "")
+FFXIV_TIMER_RELAY_SECRET = (
+    _ffxiv_timer_relay_secret_override if _ffxiv_timer_relay_secret_override is not None
+    else os.getenv("FFXIV_TIMER_RELAY_SECRET", "")
+)
 QUESTLOG_LFG_API_TOKEN = os.getenv("QUESTLOG_LFG_API_TOKEN", "").strip()
 DISCORD_BOT_TOKEN = os.getenv("WARDEN_BOT_TOKEN", "")
 

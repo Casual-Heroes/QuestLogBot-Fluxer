@@ -2,67 +2,46 @@
 #
 # Posts three types of time-based alerts to configured Fluxer channels:
 #   1. Gathering nodes  - warning X minutes before unspoiled/legendary nodes spawn in Eorzea time
-#   2. Ocean Fishing    - registration-open alert 45 min before each 2-hour departure window
+#   2. Ocean Fishing    - registration-open alert 15 min before each 2-hour departure window
 #   3. Daily/Weekly resets - reminder when daily (15:00 UTC) and weekly (Tue 08:00 UTC) resets hit
 #
-# Config stored in web_ffxiv_timer_channels (one row per guild).
+# Destinations are configured in QuestLog Admin Broadcasts.
 # Node data loaded from ffxiv_gathering_nodes.json (same file the website uses).
 
 import asyncio
+import hashlib
 import json
 import math
 import time
 import os
-import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
-import fluxer
+import aiohttp
 from fluxer import Cog
 from sqlalchemy import text
 
-from config import logger, db_session_scope
+from config import FFXIV_TIMER_RELAY_SECRET, db_session_scope, logger
 
 # ---------------------------------------------------------------------------
 # Eorzea time constants
 # ---------------------------------------------------------------------------
-# 1 real second = 20/1440 Eorzea minutes (Eorzea day = 70 real minutes = 4200 real seconds)
-ET_RATIO = 20 / 1440  # Eorzea minutes per real second... actually: 1440 ET min / 4200 real sec
-EORZEA_DAY_SECONDS = 4200  # 70 real minutes = 1 Eorzea day
-
-def _eorzea_time(unix_ts=None):
-    """Return (eorzea_hour, eorzea_minute) for a given unix timestamp (default: now)."""
-    if unix_ts is None:
-        unix_ts = time.time()
-    et_minutes_total = (unix_ts / EORZEA_DAY_SECONDS) * 1440
-    et_minutes_today = et_minutes_total % 1440
-    h = int(et_minutes_today // 60)
-    m = int(et_minutes_today % 60)
-    return h, m
-
-def _et_minutes_since_midnight(unix_ts=None):
-    """Total Eorzea minutes elapsed since last Eorzea midnight."""
-    if unix_ts is None:
-        unix_ts = time.time()
-    et_minutes_total = (unix_ts / EORZEA_DAY_SECONDS) * 1440
-    return et_minutes_total % 1440
-
-def _real_seconds_until_et_minute(target_et_minute, unix_ts=None):
-    """Seconds of real time until a given Eorzea minute-of-day arrives (0-1439)."""
-    if unix_ts is None:
-        unix_ts = time.time()
-    current_et = _et_minutes_since_midnight(unix_ts)
-    if target_et_minute > current_et:
-        et_remaining = target_et_minute - current_et
-    else:
-        et_remaining = (1440 - current_et) + target_et_minute
-    return et_remaining * (EORZEA_DAY_SECONDS / 1440)
+EORZEA_DAY_SECONDS = 4200
+EORZEA_HOUR_SECONDS = EORZEA_DAY_SECONDS // 24
+EORZEA_MINUTE_SECONDS = EORZEA_HOUR_SECONDS / 60
+GATHERING_ACTIVE_GRACE = 60
+RESET_GRACE_SECONDS = 30 * 60
+GATHERING_POLL_SECONDS = 5
+REAL_TIME_POLL_SECONDS = 30
+DISCORD_RELAY_URL = "http://questlog.casual-heroes.com/api/internal/ffxiv/timer-relay/"
+DISCORD_RELAY_SOCKET = "/run/casualheroes/casualheroes.sock"
+MAX_DISCORD_PENDING = 24
 
 # ---------------------------------------------------------------------------
-# Ocean Fishing constants (matches views_ffxiv.py exactly)
+# Ocean Fishing registration uses the same 15-minute window as QuestLog.
 # ---------------------------------------------------------------------------
 _OF_EPOCH_ANCHOR     = 1593302400  # 2020-06-28 00:00:00 UTC - known window 0 start
 _OF_WINDOW_DURATION  = 7200        # 2 hours per window
-_OF_REG_OFFSET       = 2700        # registration opens 45 min before departure
+_OF_REG_OFFSET       = 900         # 15-minute registration window
 
 _OF_ROUTES = [
     {'name': 'Indigo Route',    'color': 'indigo', 'stops': ['Bloodbrine Sea',  'Rothlyt Sound',       'Northern Strait of Merlthor'], 'times': ['Day',    'Sunset',  'Night'],   'blue_fish': ['Hafgufa', 'Seafaring Toad'], 'achievement_fish': ['Hafgufa', 'Seafaring Toad', 'Coral Manta']},
@@ -79,17 +58,18 @@ def _of_window_start(window_num):
     return _OF_EPOCH_ANCHOR + window_num * _OF_WINDOW_DURATION
 
 def _current_of_window_num(ts=None):
-    ts = ts or time.time()
+    ts = time.time() if ts is None else ts
     return int((ts - _OF_EPOCH_ANCHOR) // _OF_WINDOW_DURATION)
 
 # ---------------------------------------------------------------------------
 # Gathering node data
 # ---------------------------------------------------------------------------
+_NODES_PATH_CURRENT = '/srv/ch-webserver/app/ffxiv/static/data/ffxiv_gathering_nodes.json'
 _NODES_PATH = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'ch-webserver', 'app', 'static', 'data', 'ffxiv_gathering_nodes.json')
 _NODES_PATH_ALT = '/srv/ch-webserver/app/static/data/ffxiv_gathering_nodes.json'
 
 def _load_nodes():
-    for path in (_NODES_PATH, _NODES_PATH_ALT):
+    for path in (_NODES_PATH_CURRENT, _NODES_PATH, _NODES_PATH_ALT):
         try:
             with open(os.path.abspath(path)) as f:
                 return json.load(f)
@@ -126,6 +106,10 @@ class FFXIVTimersCog(Cog):
         self._task_gathering = None
         self._task_ocean     = None
         self._task_resets    = None
+        self._warned_unavailable_relay = False
+        self._discord_tasks = {}
+        self._board_poll_at = {}
+        self._discord_slots = asyncio.Semaphore(2)
 
     @Cog.listener()
     async def on_ready(self):
@@ -137,6 +121,13 @@ class FFXIVTimersCog(Cog):
             self._task_resets = asyncio.ensure_future(self._loop_resets())
         logger.info("FFXIVTimers: all timer loops started")
 
+    async def cog_unload(self):
+        tasks = [task for task in (self._task_gathering, self._task_ocean, self._task_resets,
+                                   *self._discord_tasks.values()) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     # ------------------------------------------------------------------
     # DB helpers
     # ------------------------------------------------------------------
@@ -146,8 +137,11 @@ class FFXIVTimersCog(Cog):
         try:
             with db_session_scope() as db:
                 row = db.execute(text(
-                    "SELECT id, guild_id, channel_id, is_enabled, embed_footer, embed_title, discord_webhook_url "
-                    "FROM web_fluxer_webhook_configs WHERE event_type = :e LIMIT 1"
+                    "SELECT c.event_type, c.guild_id, c.channel_id, c.is_enabled, c.embed_footer, "
+                    "c.embed_title, (c.discord_webhook_url IS NOT NULL AND c.discord_webhook_url != '') "
+                    "AS has_discord_destination FROM web_fluxer_webhook_configs c "
+                    "JOIN web_fluxer_guild_channels ch ON c.guild_id=ch.guild_id AND c.channel_id=ch.channel_id "
+                    "WHERE c.event_type=:e LIMIT 1"
                 ), {'e': event_type}).fetchone()
                 if row:
                     return dict(row._mapping)
@@ -156,75 +150,161 @@ class FFXIVTimersCog(Cog):
             logger.error(f"FFXIVTimers: error loading config for {event_type}: {e}")
             return None
 
-    async def _send_discord_webhook(self, webhook_url, embed):
-        """POST embed to a Discord webhook URL."""
-        import urllib.request as _urllib_req
-        import urllib.error as _urllib_err
+    async def _send_discord_relay(self, cfg, slot, occurrence, embed):
         try:
-            payload = json.dumps({'embeds': [embed]}).encode()
-            req = _urllib_req.Request(webhook_url, data=payload,
-                headers={'Content-Type': 'application/json', 'User-Agent': 'QuestLog-Timers/1.0'})
-            with _urllib_req.urlopen(req, timeout=10) as resp:
-                pass
-        except Exception as e:
-            logger.warning(f"FFXIVTimers: Discord webhook send failed: {e}")
+            connector = aiohttp.UnixConnector(path=DISCORD_RELAY_SOCKET)
+            timeout = aiohttp.ClientTimeout(total=12)
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+                async with session.post(
+                    DISCORD_RELAY_URL,
+                    headers={'X-FFXIV-Timer-Secret': FFXIV_TIMER_RELAY_SECRET, 'X-Forwarded-Proto': 'https'},
+                    json={'event': cfg['event_type'], 'guild_id': str(cfg['guild_id']),
+                          'channel_id': str(cfg['channel_id']), 'slot': slot,
+                          'occurrence': occurrence, 'embed': embed},
+                    allow_redirects=False,
+                ) as response:
+                    if response.status == 200:
+                        return (await response.json()).get('ok') is True
+                    if response.status not in (409, 429):
+                        logger.warning("FFXIVTimers: QuestLog Discord relay returned HTTP %s", response.status)
+        except (aiohttp.ClientError, TimeoutError, ValueError, AttributeError) as error:
+            logger.warning("FFXIVTimers: QuestLog Discord relay failed (%s)", type(error).__name__)
+        return False
+
+    def _schedule_discord(self, cfg, key, slot, occurrence, deadline, make_embed, now):
+        if not cfg.get('has_discord_destination'):
+            return
+        if not FFXIV_TIMER_RELAY_SECRET:
+            if not self._warned_unavailable_relay:
+                self._warned_unavailable_relay = True
+                logger.warning("FFXIVTimers: QuestLog Discord timer relay is not configured")
+            return
+        job = (key, None if slot == 'board' else occurrence)
+        if job in self._discord_tasks or len(self._discord_tasks) >= MAX_DISCORD_PENDING:
+            return
+        self._discord_tasks[job] = asyncio.create_task(
+            self._deliver_discord(cfg, key, slot, occurrence, deadline, make_embed, now)
+        )
+        self._discord_tasks[job].add_done_callback(lambda _: self._discord_tasks.pop(job, None))
+
+    def _schedule_board(self, event, cfg, checked_at, now):
+        destination = (event, str(cfg["guild_id"]), str(cfg["channel_id"]))
+        if checked_at < self._board_poll_at.get(event, 0):
+            return
+        self._board_poll_at[event] = checked_at + 15
+        self._schedule_discord(cfg, destination, "board", int(checked_at),
+                               checked_at + 75, lambda: None, now)
+
+    async def _deliver_discord(self, cfg, key, slot, occurrence, deadline, make_embed, now):
+        try:
+            async with self._discord_slots:
+                if (time.time() if now is None else now) >= deadline:
+                    return
+                if slot == "board":
+                    await self._send_discord_relay(cfg, slot, occurrence, None)
+                    return
+                last = await asyncio.to_thread(self._delivery_record, key)
+                if last is not None and last >= occurrence:
+                    return
+                if (time.time() if now is None else now) >= deadline:
+                    return
+                if await self._send_discord_relay(cfg, slot, occurrence, make_embed()):
+                    await asyncio.to_thread(self._delivery_record, key, occurrence)
+        except Exception as error:
+            logger.warning("FFXIVTimers: could not record a Discord timer delivery (%s)", type(error).__name__)
 
     async def _send(self, channel_id, embed):
         try:
-            await self.bot._http.send_message(str(channel_id), embeds=[embed])
-        except Exception as e:
-            logger.warning(f"FFXIVTimers: send to {channel_id} failed: {e}")
+            message = await self.bot._http.send_message(str(channel_id), embeds=[embed])
+            return bool(message and message.get('id'))
+        except Exception as error:
+            logger.warning("FFXIVTimers: send to %s failed (%s)", channel_id, type(error).__name__)
+            return False
 
-    # ------------------------------------------------------------------
-    # Gathering loop
-    # ------------------------------------------------------------------
+    @staticmethod
+    def _delivery_record(key, occurrence=None):
+        with db_session_scope() as db:
+            if occurrence is None:
+                value = db.execute(text(
+                    "SELECT value FROM web_site_config WHERE `key`=:key"
+                ), {'key': key}).scalar()
+                return int(value) if value else None
+            db.execute(text(
+                "INSERT INTO web_site_config (`key`, value, updated_at) VALUES (:key,:value,:now) "
+                "ON DUPLICATE KEY UPDATE value=GREATEST(CAST(value AS UNSIGNED),:value), updated_at=:now"
+            ), {'key': key, 'value': occurrence, 'now': int(time.time())})
+
+    async def _deliver(self, cfg, slot, occurrence, deadline, make_embed, *, now=None):
+        """Remember confirmed sends per destination and stable timer slot."""
+        if (time.time() if now is None else now) >= deadline:
+            return
+        destination = f"{cfg['guild_id']}:{cfg['channel_id']}"
+        for platform in ('discord', 'fluxer'):
+            digest = hashlib.sha256(f"{platform}:{destination}:{slot}".encode()).hexdigest()
+            key = f"ffxiv_timer:{digest[:40]}"
+            if platform == 'discord':
+                if slot == 'ocean':
+                    self._schedule_discord(cfg, key, slot, occurrence, deadline, make_embed, now)
+                continue
+            last = await asyncio.to_thread(self._delivery_record, key)
+            if last is not None and last >= occurrence:
+                continue
+            if (time.time() if now is None else now) >= deadline:
+                continue
+            if await self._send(cfg['channel_id'], make_embed()):
+                await asyncio.to_thread(self._delivery_record, key, occurrence)
 
     async def _loop_gathering(self):
-        await asyncio.sleep(10)
         nodes = _timed_nodes()
-        logger.info(f"FFXIVTimers: gathering loop started with {len(nodes)} timed nodes")
-
+        logger.info("FFXIVTimers: gathering loop started with %s timed nodes", len(nodes))
+        cfg = None
+        next_config_check = 0
         while True:
             try:
-                await self._check_gathering(nodes)
-            except Exception as e:
-                logger.error(f"FFXIVTimers: gathering loop error: {e}", exc_info=True)
-            # Check every 30 real seconds - Eorzea time moves fast
-            await asyncio.sleep(30)
+                if time.monotonic() >= next_config_check:
+                    cfg = await asyncio.to_thread(self._get_config, 'ffxiv_gathering')
+                    next_config_check = time.monotonic() + REAL_TIME_POLL_SECONDS
+                await self._check_gathering(nodes, cfg)
+            except Exception:
+                logger.exception("FFXIVTimers: gathering loop error")
+            await asyncio.sleep(GATHERING_POLL_SECONDS)
 
-    async def _check_gathering(self, nodes):
-        cfg = self._get_config('ffxiv_gathering')
+    async def _check_gathering(self, nodes, cfg, *, now=None):
         if not cfg or not cfg.get('is_enabled') or not cfg.get('channel_id'):
             return
 
-        channel_id = cfg['channel_id']
-        warn_min = int(cfg.get('embed_footer') or 5)
-
-        now = time.time()
-        et_h, et_m = _eorzea_time(now)
-        et_min = et_h * 60 + et_m
-
+        warn_min = max(0, min(60, int(cfg.get('embed_footer') or 5)))
+        checked_at = time.time() if now is None else now
+        self._schedule_board('ffxiv_gathering', cfg, checked_at, now)
+        day = int(checked_at // EORZEA_DAY_SECONDS)
+        due = []
         for node in nodes:
-            for spawn_et_hour in node['times']:
-                spawn_et_min = spawn_et_hour * 60
+            for hour in node['times']:
+                # Check the preceding day for active midnight spawns and the
+                # upcoming day for warnings shortly before midnight.
+                today_spawn = day * EORZEA_DAY_SECONDS + hour * EORZEA_HOUR_SECONDS
+                last_spawn = today_spawn if today_spawn <= checked_at else today_spawn - EORZEA_DAY_SECONDS
+                next_spawn = last_spawn + EORZEA_DAY_SECONDS
                 uptime = node.get('uptime', 180)
+                active_deadline = last_spawn + min(GATHERING_ACTIVE_GRACE, uptime * EORZEA_MINUTE_SECONDS)
+                slot = f"gather:{node.get('id') or (node['name'], node.get('zone'), node.get('job'))}:{hour}"
+                if checked_at < active_deadline:
+                    due.append((active_deadline, slot + ':active', last_spawn, node, hour, uptime))
+                if next_spawn - warn_min * EORZEA_MINUTE_SECONDS <= checked_at < next_spawn:
+                    due.append((next_spawn, slot + ':warning', next_spawn, node, hour, uptime))
 
-                active = (spawn_et_min <= et_min < spawn_et_min + uptime) or \
-                         (spawn_et_min + uptime > 1440 and et_min < (spawn_et_min + uptime) % 1440)
-
-                warn_et_min = (spawn_et_min - warn_min) % 1440
-
-                if warn_et_min <= et_min < warn_et_min + 1 and not active:
-                    embed = self._gathering_warning_embed(node, spawn_et_hour, warn_min)
-                    await self._send(channel_id, embed)
-                    if cfg.get('discord_webhook_url'):
-                        await self._send_discord_webhook(cfg['discord_webhook_url'], embed)
-
-                if et_min == spawn_et_min:
-                    embed = self._gathering_active_embed(node, spawn_et_hour, uptime)
-                    await self._send(channel_id, embed)
-                    if cfg.get('discord_webhook_url'):
-                        await self._send_discord_webhook(cfg['discord_webhook_url'], embed)
+        for deadline, slot, occurrence, node, hour, uptime in sorted(due, key=lambda event: event[0]):
+            if slot.endswith(':active'):
+                def make_embed(node=node, hour=hour, uptime=uptime, occurrence=occurrence):
+                    current = time.time() if now is None else now
+                    remaining = max(1, math.ceil((occurrence + uptime * EORZEA_MINUTE_SECONDS - current) / 60))
+                    return self._gathering_active_embed(node, hour, uptime, remaining)
+            else:
+                def make_embed(node=node, hour=hour, occurrence=occurrence):
+                    current = time.time() if now is None else now
+                    remaining = max(1, math.ceil((occurrence - current) / EORZEA_MINUTE_SECONDS))
+                    return self._gathering_warning_embed(node, hour, remaining)
+            await self._deliver(cfg, slot, occurrence, deadline, make_embed, now=now)
 
     def _gathering_warning_embed(self, node, spawn_et_hour, warn_min):
         job = node.get('job', '')
@@ -248,7 +328,7 @@ class FFXIVTimersCog(Cog):
             'footer': {'text': f'{node.get("limitType", "")} Node'},
         }
 
-    def _gathering_active_embed(self, node, spawn_et_hour, uptime_min):
+    def _gathering_active_embed(self, node, spawn_et_hour, uptime_min, remaining_minutes):
         job = node.get('job', '')
         color = JOB_COLORS.get(job, COLOR_GATHERING)
         icon = JOB_ICONS.get(job, '🌿')
@@ -256,11 +336,10 @@ class FFXIVTimersCog(Cog):
         items_str = '\n'.join(f'- {i}' for i in items) if items else 'Unknown'
         coords = node.get('coords', [])
         coords_str = f"({coords[0]}, {coords[1]})" if len(coords) == 2 else ''
-        uptime_real_min = int(uptime_min * EORZEA_DAY_SECONDS / 1440 / 60)
         return {
             'title': f'{icon} Node Now Active - {node["name"]}',
             'url': 'https://questlog.casual-heroes.com/ffxiv/tools/gathering/',
-            'description': f'This node is **active now!** You have ~{uptime_real_min} real minutes.',
+            'description': f'This node is **active now!** You have ~{remaining_minutes} real minutes.',
             'color': color,
             'fields': [
                 {'name': 'Zone', 'value': node.get('zone', 'Unknown'), 'inline': True},
@@ -276,36 +355,32 @@ class FFXIVTimersCog(Cog):
     # ------------------------------------------------------------------
 
     async def _loop_ocean(self):
-        await asyncio.sleep(20)
-        logger.info("FFXIVTimers: ocean fishing loop started")
+        await self._poll("ocean fishing", self._check_ocean)
+
+    async def _poll(self, name, check):
+        logger.info("FFXIVTimers: %s loop started", name)
         while True:
             try:
-                await self._check_ocean()
-            except Exception as e:
-                logger.error(f"FFXIVTimers: ocean loop error: {e}", exc_info=True)
-            await asyncio.sleep(60)
+                await check()
+            except Exception:
+                logger.exception("FFXIVTimers: %s loop error", name)
+            await asyncio.sleep(REAL_TIME_POLL_SECONDS)
 
-    async def _check_ocean(self):
-        cfg = self._get_config('ffxiv_ocean')
+    async def _check_ocean(self, *, now=None):
+        cfg = await asyncio.to_thread(self._get_config, 'ffxiv_ocean')
         if not cfg or not cfg.get('is_enabled') or not cfg.get('channel_id'):
             return
 
-        now = time.time()
-        current_wnum = _current_of_window_num(now)
-        next_wnum = current_wnum + 1
-        next_start = _of_window_start(next_wnum)
-        reg_opens = next_start - _OF_REG_OFFSET
-
-        if reg_opens <= now < reg_opens + 60:
-            route = _OF_ROUTES[next_wnum % 8]
-            embed = self._ocean_embed(route, next_start)
-            await self._send(cfg['channel_id'], embed)
-            if cfg.get('discord_webhook_url'):
-                await self._send_discord_webhook(cfg['discord_webhook_url'], embed)
+        checked_at = time.time() if now is None else now
+        next_window = _current_of_window_num(checked_at) + 1
+        departure = _of_window_start(next_window)
+        if departure - _OF_REG_OFFSET <= checked_at < departure:
+            route = _OF_ROUTES[next_window % len(_OF_ROUTES)]
+            await self._deliver(cfg, 'ocean', departure, departure,
+                                lambda: self._ocean_embed(route, departure), now=now)
 
     def _ocean_embed(self, route, departure_ts):
-        dep_dt = datetime.fromtimestamp(departure_ts, tz=timezone.utc)
-        dep_str = dep_dt.strftime('%b %d at %H:%M UTC')
+        dep_str = f'<t:{departure_ts}:F>'
         color = 0x5865F2 if route['color'] == 'indigo' else 0xED4245
 
         stops_val = '\n'.join(
@@ -317,7 +392,7 @@ class FFXIVTimersCog(Cog):
         return {
             'title': f'🎣 Ocean Fishing - Registration Now Open!',
             'url': 'https://questlog.casual-heroes.com/ffxiv/tools/ocean-fishing/',
-            'description': f'**{route["name"]}** departing **{dep_str}**\nRegistration closes at departure. Board at the Limsa Lominsa Lower Decks (hawker\'s stall).',
+            'description': f'**{route["name"]}** departing {dep_str}\nRegistration closes at departure. Board at the Limsa Lominsa Lower Decks (hawker\'s stall).',
             'color': color,
             'fields': [
                 {'name': 'Stops', 'value': stops_val, 'inline': False},
@@ -331,39 +406,29 @@ class FFXIVTimersCog(Cog):
     # ------------------------------------------------------------------
 
     async def _loop_resets(self):
-        await asyncio.sleep(30)
-        logger.info("FFXIVTimers: resets loop started")
-        while True:
-            try:
-                await self._check_resets()
-            except Exception as e:
-                logger.error(f"FFXIVTimers: resets loop error: {e}", exc_info=True)
-            await asyncio.sleep(60)
+        await self._poll("resets", self._check_resets)
 
-    async def _check_resets(self):
-        cfg = self._get_config('ffxiv_resets')
+    async def _check_resets(self, *, now=None):
+        cfg = await asyncio.to_thread(self._get_config, 'ffxiv_resets')
         if not cfg or not cfg.get('is_enabled') or not cfg.get('channel_id'):
             return
 
-        # daily/weekly flags stored as "daily,weekly" csv in embed_title
+        checked_at = time.time() if now is None else now
+        self._schedule_board('ffxiv_resets', cfg, checked_at, now)
+        today = datetime.fromtimestamp(checked_at, tz=timezone.utc)
         flags = (cfg.get('embed_title') or 'daily,weekly').split(',')
-        want_daily  = 'daily'  in flags
-        want_weekly = 'weekly' in flags
-
-        now = datetime.now(tz=timezone.utc)
-        is_daily_reset  = (now.hour == 15 and now.minute == 0 and now.second < 60)
-        is_weekly_reset = (now.weekday() == 1 and now.hour == 8 and now.minute == 0 and now.second < 60)
-
-        if is_daily_reset and want_daily:
-            embed = self._daily_reset_embed(now)
-            await self._send(cfg['channel_id'], embed)
-            if cfg.get('discord_webhook_url'):
-                await self._send_discord_webhook(cfg['discord_webhook_url'], embed)
-        if is_weekly_reset and want_weekly:
-            embed = self._weekly_reset_embed(now)
-            await self._send(cfg['channel_id'], embed)
-            if cfg.get('discord_webhook_url'):
-                await self._send_discord_webhook(cfg['discord_webhook_url'], embed)
+        resets = (
+            ('daily', today.replace(hour=15, minute=0, second=0, microsecond=0), self._daily_reset_embed),
+            ('weekly', today.replace(hour=8, minute=0, second=0, microsecond=0), self._weekly_reset_embed),
+        )
+        for kind, reset_at, make_embed in resets:
+            if kind not in flags or (kind == 'weekly' and today.weekday() != 1):
+                continue
+            occurrence = int(reset_at.timestamp())
+            deadline = occurrence + RESET_GRACE_SECONDS
+            if occurrence <= checked_at < deadline:
+                await self._deliver(cfg, kind, occurrence, deadline,
+                                    lambda make_embed=make_embed, reset_at=reset_at: make_embed(reset_at), now=now)
 
     def _daily_reset_embed(self, dt):
         date_str = dt.strftime('%A, %B %d')
