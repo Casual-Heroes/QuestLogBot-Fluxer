@@ -57,8 +57,10 @@ class FFXIVTimersCog(Cog):
                     "SELECT c.event_type, c.guild_id, c.channel_id, c.is_enabled, "
                     "(c.discord_webhook_url IS NOT NULL AND c.discord_webhook_url != '') "
                     "AS has_discord_destination FROM web_fluxer_webhook_configs c "
-                    "JOIN web_fluxer_guild_channels ch ON c.guild_id=ch.guild_id AND c.channel_id=ch.channel_id "
-                    "WHERE c.event_type=:e LIMIT 1"
+                    "LEFT JOIN web_fluxer_guild_channels ch ON c.guild_id=ch.guild_id AND c.channel_id=ch.channel_id "
+                    "WHERE c.event_type=:e AND (ch.channel_id IS NOT NULL OR ("
+                    "NULLIF(c.guild_id, '') IS NULL AND NULLIF(c.channel_id, '') IS NULL "
+                    "AND NULLIF(c.discord_webhook_url, '') IS NOT NULL)) LIMIT 1"
                 ), {'e': event_type}).fetchone()
                 if row:
                     return dict(row._mapping)
@@ -75,8 +77,8 @@ class FFXIVTimersCog(Cog):
                 async with session.post(
                     TIMER_RELAY_URL,
                     headers={'X-FFXIV-Timer-Secret': FFXIV_TIMER_RELAY_SECRET, 'X-Forwarded-Proto': 'https'},
-                    json={'event': cfg['event_type'], 'guild_id': str(cfg['guild_id']),
-                          'channel_id': str(cfg['channel_id']), 'slot': slot,
+                    json={'event': cfg['event_type'], 'guild_id': str(cfg['guild_id'] or ''),
+                          'channel_id': str(cfg['channel_id'] or ''), 'slot': slot,
                           'occurrence': occurrence, 'embed': None},
                     allow_redirects=False,
                 ) as response:
@@ -95,8 +97,15 @@ class FFXIVTimersCog(Cog):
                 logger.warning("FFXIVTimers: QuestLog timer relay is not configured")
             return
 
-        destination = (cfg["event_type"], str(cfg["guild_id"]), str(cfg["channel_id"]))
-        slots = ("board", "fluxer-board") if cfg.get("has_discord_destination") else ("fluxer-board",)
+        guild, channel = cfg.get("guild_id"), cfg.get("channel_id")
+        if bool(guild) != bool(channel):
+            return
+        destination = (cfg["event_type"], guild, channel)
+        slots = []
+        if cfg.get("has_discord_destination"):
+            slots.append("board")
+        if guild and channel:
+            slots.append("fluxer-board")
         for slot in slots:
             key = (*destination, slot)
             if key in self._relay_tasks or len(self._relay_tasks) >= MAX_RELAY_PENDING:
@@ -118,7 +127,7 @@ class FFXIVTimersCog(Cog):
 
     async def _refresh_boards(self, event_type, now):
         cfg = await asyncio.to_thread(self._get_config, event_type)
-        if cfg and cfg.get("is_enabled") and cfg.get("channel_id"):
+        if cfg and cfg.get("is_enabled"):
             self._schedule_boards(cfg, time.time() if now is None else now, now)
 
     async def _loop_ocean(self):
