@@ -555,9 +555,9 @@ async def _get_amp_server_password(instance, kvp: dict) -> str | None:
             return password
     except Exception as e:
         logger.warning(
-            'AMP discovery: password lookup failed for %s: %s',
+            'AMP discovery: password lookup failed for %s (%s)',
             getattr(instance, 'instance_name', 'unknown'),
-            e,
+            type(e).__name__,
         )
 
     # None means this source did not contain the setting. The discovery SQL
@@ -922,16 +922,9 @@ async def discover_instances():
                     'dname':  display_name,
                     'pw':     server_pw,
                 })
-            password_state = (
-                'unchanged' if server_pw is None
-                else ('set' if server_pw else 'none')
-            )
-            logger.info(
-                f'AMP discovery: registered {name} ({game_type}), '
-                f'password={password_state}'
-            )
+            logger.info("AMP discovery: registered %s (%s)", name, game_type)
         except Exception as e:
-            logger.error(f'AMP discovery upsert failed for {name}: {e}')
+            logger.error("AMP discovery upsert failed for %s (%s)", name, type(e).__name__)
 
     # Remove DB records for instances that no longer exist in AMP
     amp_names = [getattr(i, 'instance_name', None) for i in instances]

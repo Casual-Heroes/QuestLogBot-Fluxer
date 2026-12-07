@@ -13,6 +13,7 @@ Setup:
 """
 
 import os
+import re
 import time
 import aiohttp
 import asyncio
@@ -20,6 +21,7 @@ import logging
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass, field
 from functools import wraps
+from urllib.parse import urlsplit
 
 logger = logging.getLogger("fluxer.igdb")
 
@@ -52,6 +54,72 @@ async def _rate_limit():
         if elapsed < _min_request_interval:
             await asyncio.sleep(_min_request_interval - elapsed)
         _last_request_time = time.time()
+
+
+_WEBSITE_CATEGORIES = {
+    "store.steampowered.com": 13,
+    "epicgames.com": 16,
+    "www.epicgames.com": 16,
+    "store.epicgames.com": 16,
+    "gog.com": 17,
+    "www.gog.com": 17,
+    "discord.gg": 18,
+    "discord.com": 18,
+    "www.discord.com": 18,
+    "discordapp.com": 18,
+    "www.discordapp.com": 18,
+}
+
+
+def _parse_website_url(value: str):
+    if not isinstance(value, str) or not value or any(
+        char.isspace() or ord(char) < 32 or ord(char) == 127 or char == "\\"
+        for char in value
+    ):
+        return None
+    try:
+        url = urlsplit(value)
+        if (url.scheme not in ("http", "https") or not url.hostname
+                or url.username is not None or url.password is not None
+                or url.port not in (None, 443 if url.scheme == "https" else 80)):
+            return None
+    except ValueError:
+        return None
+    return url
+
+
+def steam_store_app_id(value: str) -> int | None:
+    url = _parse_website_url(value)
+    if not url or url.scheme != "https" or url.hostname != "store.steampowered.com":
+        return None
+    match = re.fullmatch(r"/app/([0-9]{1,10})(?:/[^/]+)?/?", url.path)
+    if not match:
+        return None
+    app_id = int(match.group(1))
+    return app_id if 0 < app_id <= 2**32 - 1 else None
+
+
+def _game_website(website: dict) -> dict | None:
+    if not isinstance(website, dict):
+        return None
+    value = website.get("url")
+    url = _parse_website_url(value)
+    if not url:
+        return None
+
+    category = website.get("category")
+    if category is not None and type(category) is not int:
+        return None
+    detected = _WEBSITE_CATEGORIES.get(url.hostname)
+    category = category or detected
+    if category in (13, 16, 17, 18) and (detected != category or url.scheme != "https"):
+        return None
+    if category == 13:
+        app_id = steam_store_app_id(value)
+        if not app_id:
+            return None
+        value = f"https://store.steampowered.com/app/{app_id}/"
+    return {"category": category, "url": value}
 
 
 @dataclass
@@ -794,21 +862,10 @@ async def search_upcoming_games(
                     videos_list.append({"name": video.get("name", "Trailer"), "video_id": video_id})
 
             websites_list = []
-            # Website categories: 1=official, 13=steam, 16=epicgames, 17=gog, 18=discord
             for website in game_data.get("websites", []):
-                category = website.get("category")
-                url = website.get("url")
-                if url:
-                    if not category:
-                        if 'store.steampowered.com' in url:
-                            category = 13
-                        elif 'store.epicgames.com' in url or 'epicgames.com' in url:
-                            category = 16
-                        elif 'gog.com' in url:
-                            category = 17
-                        elif 'discord.gg' in url or 'discord.com' in url:
-                            category = 18
-                    websites_list.append({"category": category, "url": url})
+                normalized = _game_website(website)
+                if normalized:
+                    websites_list.append(normalized)
 
             game = IGDBGame(
                 id=game_data["id"],

@@ -305,14 +305,10 @@ async def _run_discovery_for_guild(bot, guild_id: str, channel_id: str,
         if hasattr(game, 'websites') and game.websites:
             for website in game.websites:
                 if isinstance(website, dict) and website.get('category') == 13:
-                    url = website.get('url', '')
-                    steam_url = url
-                    if '/app/' in url:
-                        try:
-                            steam_app_id = int(url.split('/app/')[1].split('/')[0].split('?')[0])
-                        except (ValueError, IndexError):
-                            pass
-                    break
+                    steam_app_id = igdb.steam_store_app_id(website.get('url', ''))
+                    if steam_app_id:
+                        steam_url = f"https://store.steampowered.com/app/{steam_app_id}/"
+                        break
 
         _record_announced_game(guild_id, game, steam_app_id)
         games_to_announce.append(game)

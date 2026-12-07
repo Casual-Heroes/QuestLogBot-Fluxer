@@ -134,6 +134,7 @@ def get_engine():
         _engine = create_engine(
             get_database_url(),
             echo=os.getenv("DB_ECHO", "false").lower() == "true",
+            hide_parameters=True,
             poolclass=QueuePool,
             pool_size=10,
             max_overflow=5,
@@ -163,7 +164,7 @@ def db_session_scope():
         session.commit()
     except Exception as e:
         session.rollback()
-        logger.error(f"DB transaction failed: {e}", exc_info=True)
+        logger.error("DB transaction failed (%s)", type(e).__name__)
         raise
     finally:
         session.close()
