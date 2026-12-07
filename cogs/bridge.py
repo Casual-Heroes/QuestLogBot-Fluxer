@@ -80,8 +80,6 @@ _RELAY_PREFIXES = ('**[D]', '**[F]', '**[M]', '[D]', '[F]', '[M]')
 
 _CUSTOM_EMOJI_RE = re.compile(r'<a?:(\w+):\d+>')
 
-# Matches a string that is purely one or more URLs (possibly separated by whitespace)
-_URL_ONLY_RE = re.compile(r'^(https?://\S+\s*)+$')
 _PROVENANCE_HEADER_RE = re.compile(
     r'^(?:> [^\r\n]*\n)?\*\*\[(?P<tag>[DFM])\] [^\r\n]{1,100}:\*\*',
 )
@@ -256,6 +254,15 @@ def _safe_bridge_edit(existing_content: str, pending_content: str) -> str | None
     return existing_content[:existing_match.end()] + pending_content[pending_match.end():]
 
 
+def _has_only_urls(text: str) -> bool:
+    parts = text.split()
+    return bool(parts) and all(
+        part.startswith(("https://", "http://"))
+        and len(part) > part.index("://") + 3
+        for part in parts
+    )
+
+
 def _format_bridged(tag: str, author: str, content: str, reply_quote: str = '') -> str:
     """
     Format a bridged message for delivery.
@@ -270,7 +277,7 @@ def _format_bridged(tag: str, author: str, content: str, reply_quote: str = '') 
         prefix = f"> {' '.join(str(reply_quote).split())[:120]}\n"
     else:
         prefix = ''
-    if body and _URL_ONLY_RE.match(body):
+    if _has_only_urls(body):
         return f"{prefix}{header}\n{body}"
     if body.startswith('>'):
         return f"{prefix}{header}\n{body}"
@@ -409,8 +416,17 @@ class BridgeCog(Cog):
             elif getattr(emb, 'thumbnail', None) and getattr(emb.thumbnail, 'url', None) and getattr(emb, 'type', None) in ('rich', 'link'):
                 img_url = str(emb.thumbnail.url)
             if img_url and img_url.startswith('https://'):
-                lower = img_url.split('?')[0].lower()
-                if lower.endswith('.gif') or 'tenor.com' in img_url or 'giphy.com' in img_url:
+                try:
+                    parsed_image = urllib.parse.urlsplit(img_url)
+                except ValueError:
+                    continue
+                lower = parsed_image.path.lower()
+                hostname = (parsed_image.hostname or '').lower()
+                from_gif_provider = any(
+                    hostname == domain or hostname.endswith("." + domain)
+                    for domain in ("tenor.com", "giphy.com")
+                )
+                if lower.endswith('.gif') or from_gif_provider:
                     fname, ctype = 'image.gif', 'image/gif'
                 elif lower.endswith('.png'):
                     fname, ctype = 'image.png', 'image/png'
