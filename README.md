@@ -51,14 +51,17 @@ Features depend on the bot build, connected accounts, enabled integrations, and 
 
 Run `!commands` for the game lookup menu.
 
-| Command | Game |
-| --- | --- |
-| `!dd2` | Dragon’s Dogma 2, including database records and map links where available. |
-| `!er` / `!err` | Elden Ring and Elden Ring Reforged. |
-| `!ens` | Enshrouded wiki, crafting, NPCs, quests, and map links. |
-| `!ms2` / `!r2` | Mortal Shell II and Remnant 2. |
-| `!nr` / `!cd` | No Rest for the Wicked and Crimson Desert. |
-| `!ff` | Final Fantasy XIV tools and character trackers. |
+| Command | Game | What you can look up |
+| --- | --- | --- |
+| `!dd2` | Dragon’s Dogma 2 | Database entries and map links where available. |
+| `!er` | Elden Ring | Base-game database entries. |
+| `!err` | Elden Ring Reforged | Database entries specific to Reforged. |
+| `!ens` | Enshrouded | Wiki entries for crafting, NPCs, quests, and locations. |
+| `!ms2` | Mortal Shell II | Weapons, shells, tarstones, items, and bosses. |
+| `!r2` | Remnant 2 | Weapons, archetypes, traits, mods, mutators, and bosses. |
+| `!nr` | No Rest for the Wicked | Gear, runes, gems, bosses, and world entries. |
+| `!cd` | Crimson Desert | Gear, skills, companions, mounts, bosses, and world entries. |
+| `!ff` | Final Fantasy XIV | Live tools and character progress trackers. |
 
 ## Commands
 
